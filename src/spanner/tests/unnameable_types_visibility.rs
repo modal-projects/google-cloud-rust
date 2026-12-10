@@ -26,12 +26,12 @@ use google_cloud_spanner::result::{
     ColumnIndex, RowError as ResultRowError, TransactionResult as ResultTransactionResult,
 };
 use google_cloud_spanner::retry_policy::{
-    BasicTransactionRetryPolicy as RetryPolicyBasicTransactionRetryPolicy, RetryResult,
+    BasicTransactionRetryPolicy as RetryPolicyBasicTransactionRetryPolicy,
     TransactionRetryPolicy as RetryPolicyTransactionRetryPolicy,
 };
 use google_cloud_spanner::transaction::{
-    BasicTransactionRetryPolicy, RetryResult as TransactionRetryResult, TransactionResult,
-    TransactionRetryPolicy,
+    AbortDecision, AbortState, BasicTransactionRetryPolicy, RetryResult as TransactionRetryResult,
+    TransactionResult, TransactionRetryPolicy,
 };
 use google_cloud_spanner::types::TypeCode;
 use google_cloud_spanner::value::{
@@ -95,11 +95,11 @@ fn external_can_name_and_construct_transaction_result() {
 struct ExternalCustomRetryPolicy;
 
 impl TransactionRetryPolicy for ExternalCustomRetryPolicy {
-    fn on_abort(&self, error: Error, attempts: u32, _elapsed: Duration) -> RetryResult {
-        if attempts < 2 {
-            RetryResult::Continue(error)
+    fn on_abort(&self, error: Error, state: &AbortState) -> AbortDecision {
+        if state.attempts < 2 {
+            AbortDecision::retry(state.server_delay.unwrap_or(Duration::ZERO))
         } else {
-            RetryResult::Exhausted(error)
+            AbortDecision::Stop(error)
         }
     }
 }

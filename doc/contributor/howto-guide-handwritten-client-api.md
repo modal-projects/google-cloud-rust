@@ -84,6 +84,9 @@ implementations:
 // ❌ Adding a deadline or server retry delay breaks every implementation.
 fn on_abort(&self, error: Error, attempts: u32, elapsed: Duration) -> RetryResult;
 
+// ✅ A transaction-specific state can grow without changing implementations.
+fn on_abort(&self, error: Error, state: &AbortState) -> AbortDecision;
+
 // ✅ Follows `google_cloud_gax::retry_policy::RetryPolicy`.
 fn on_error(&self, state: &RetryState, error: Error) -> RetryResult;
 ```

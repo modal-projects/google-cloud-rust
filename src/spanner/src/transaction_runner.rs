@@ -26,11 +26,10 @@ use crate::read_only_transaction::{BeginTransactionOption, ReadContextTransactio
 use crate::read_write_transaction::{ReadWriteTransaction, ReadWriteTransactionBuilder};
 use crate::transaction_retry_policy::{
     AbortBackoffParams, BasicTransactionRetryPolicy, TransactionRetryPolicy, backoff_if_aborted,
-    default_retry_backoff, extract_retry_delay, is_aborted_or_emulator_error,
+    extract_retry_delay, is_aborted_or_emulator_error,
 };
 use bytes::Bytes;
 use google_cloud_gax::backoff_policy::BackoffPolicyArg;
-use google_cloud_gax::exponential_backoff::ExponentialBackoff;
 use google_cloud_gax::retry_policy::RetryPolicyArg;
 use std::ops::AsyncFnMut;
 use std::sync::Arc;
@@ -685,7 +684,6 @@ impl TransactionRunner {
     {
         let start_time = Instant::now();
         let mut attempts: u32 = 0;
-        let backoff = default_retry_backoff();
         let deadline = self.timeout.map(|timeout| start_time + timeout);
 
         let mut force_explicit_begin = false;
@@ -749,7 +747,6 @@ impl TransactionRunner {
                 error,
                 attempts,
                 start_time.elapsed(),
-                &backoff,
                 deadline,
                 &mut force_explicit_begin,
             )
@@ -909,7 +906,6 @@ impl TransactionRunner {
         attempt_error: AttemptError,
         attempts: u32,
         elapsed: Duration,
-        backoff: &ExponentialBackoff,
         deadline: Option<Instant>,
         force_explicit_begin: &mut bool,
     ) -> Result<()> {
@@ -952,7 +948,6 @@ impl TransactionRunner {
                         attempts,
                         elapsed,
                         policy: self.retry_policy.as_ref(),
-                        backoff,
                         is_emulator: self.builder.client.is_emulator(),
                         deadline,
                     },
@@ -3965,8 +3960,7 @@ mod tests {
 
     #[tokio_test_no_panics]
     async fn transaction_runner_releases_rw_guard_before_aborted_backoff() -> anyhow::Result<()> {
-        use crate::transaction_retry_policy::TransactionRetryPolicy;
-        use google_cloud_gax::retry_result::RetryResult;
+        use crate::transaction_retry_policy::{AbortDecision, AbortState};
 
         #[derive(Debug)]
         struct GuardCheckRetryPolicy {
@@ -3975,7 +3969,7 @@ mod tests {
         }
 
         impl TransactionRetryPolicy for GuardCheckRetryPolicy {
-            fn on_abort(&self, error: Error, attempts: u32, _elapsed: StdDuration) -> RetryResult {
+            fn on_abort(&self, error: Error, state: &AbortState) -> AbortDecision {
                 if let Some(entry) = self
                     .pinned_entry
                     .lock()
@@ -3987,10 +3981,10 @@ mod tests {
                         .expect("lock active_rw_counts_during_backoff")
                         .push(entry.active_rw_count());
                 }
-                if attempts < 3 {
-                    RetryResult::Continue(error)
+                if state.attempts < 3 {
+                    AbortDecision::retry(state.server_delay.unwrap_or(Duration::ZERO))
                 } else {
-                    RetryResult::Exhausted(error)
+                    AbortDecision::Stop(error)
                 }
             }
         }
@@ -10920,7 +10914,6 @@ mod tests {
             .with_retry_policy(BasicTransactionRetryPolicy::new().with_max_attempts(3))
             .build();
 
-        let backoff = default_retry_backoff();
         // Set a deadline in the past. If backoff were evaluated, it would immediately fail
         // with the expired deadline error.
         let expired_deadline = Some(Instant::now() - Duration::from_secs(60));
@@ -10940,7 +10933,6 @@ mod tests {
                 attempt_error,
                 1,
                 Duration::from_secs(100),
-                &backoff,
                 expired_deadline,
                 &mut force_explicit_begin,
             )
@@ -10970,7 +10962,6 @@ mod tests {
                 normal_aborted,
                 1,
                 Duration::from_secs(100),
-                &backoff,
                 expired_deadline,
                 &mut force_explicit_begin,
             )

@@ -13,22 +13,56 @@
 // limitations under the License.
 
 use crate::{Error, Result};
-use google_cloud_gax::backoff_policy::BackoffPolicy;
+use google_cloud_gax::backoff_policy::{BackoffPolicy, BackoffPolicyArg};
 use google_cloud_gax::error::rpc::Code;
-use google_cloud_gax::exponential_backoff::{ExponentialBackoff, ExponentialBackoffBuilder};
-use google_cloud_gax::retry_result::RetryResult;
+use google_cloud_gax::exponential_backoff::ExponentialBackoffBuilder;
 use google_cloud_gax::retry_state::RetryState;
 use std::fmt::Debug;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
+/// State of a failed transaction attempt.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct AbortState {
+    /// Number of attempts already made, starting at one.
+    pub attempts: u32,
+    /// Time elapsed since the start of the transaction retry loop.
+    pub elapsed: Duration,
+    /// Server-provided retry delay, if any.
+    pub server_delay: Option<Duration>,
+    /// Deadline for the transaction runner, if configured.
+    pub deadline: Option<Instant>,
+}
+
+/// Whether and when to retry a failed transaction.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum AbortDecision {
+    /// Retry after the specified delay.
+    #[non_exhaustive]
+    Retry {
+        /// Time to wait before the next attempt.
+        delay: Duration,
+    },
+    /// Stop and return this error.
+    Stop(Error),
+}
+
+impl AbortDecision {
+    /// Retry after the specified delay.
+    pub fn retry(delay: Duration) -> Self {
+        Self::Retry { delay }
+    }
+}
+
 /// Defines a policy for retrying a transaction when it is aborted by Spanner.
 ///
 /// # Example
 /// ```
 /// # use google_cloud_spanner::Error;
-/// # use google_cloud_spanner::transaction::{RetryResult, TransactionRetryPolicy};
+/// # use google_cloud_spanner::transaction::{AbortDecision, AbortState, TransactionRetryPolicy};
 /// # use std::time::Duration;
 /// #[derive(Debug)]
 /// struct LimitedRetryPolicy {
@@ -36,11 +70,17 @@ use tokio::time::{Instant, sleep};
 /// }
 ///
 /// impl TransactionRetryPolicy for LimitedRetryPolicy {
-///     fn on_abort(&self, error: Error, attempts: u32, _elapsed: Duration) -> RetryResult {
-///         if attempts < self.max_attempts {
-///             RetryResult::Continue(error)
+///     fn on_abort(&self, error: Error, state: &AbortState) -> AbortDecision {
+///         let delay = state.server_delay.unwrap_or(Duration::from_millis(100));
+///         if state.attempts < self.max_attempts
+///             && state.deadline.is_none_or(|deadline| {
+///                 let now = tokio::time::Instant::now();
+///                 now < deadline && delay <= deadline.duration_since(now)
+///             })
+///         {
+///             AbortDecision::retry(delay)
 ///         } else {
-///             RetryResult::Exhausted(error)
+///             AbortDecision::Stop(error)
 ///         }
 ///     }
 /// }
@@ -54,24 +94,23 @@ use tokio::time::{Instant, sleep};
 /// attempt count or timeout limits, retrying aborted transactions until completion
 /// or runner timeout.
 pub trait TransactionRetryPolicy: Debug + Send + Sync {
-    /// Evaluates whether an aborted transaction should be retried.
+    /// Decides whether and when to retry an aborted transaction.
     ///
-    /// * `error` the `Aborted` error that was raised. Note that this policy
-    ///   takes ownership of the error and returns it embedded in the retry result.
-    /// * `attempts` is the number of attempts already made (1 for the first failure).
-    /// * `elapsed` is the total time spent executing the transaction so far.
-    fn on_abort(&self, error: Error, attempts: u32, elapsed: Duration) -> RetryResult;
+    /// Custom policies are responsible for honoring the runner deadline when
+    /// selecting a delay. The returned delay is used as-is, even if the server
+    /// provided a different delay.
+    fn on_abort(&self, error: Error, state: &AbortState) -> AbortDecision;
 }
 
 impl<T: ?Sized + TransactionRetryPolicy> TransactionRetryPolicy for Box<T> {
-    fn on_abort(&self, error: Error, attempts: u32, elapsed: Duration) -> RetryResult {
-        (**self).on_abort(error, attempts, elapsed)
+    fn on_abort(&self, error: Error, state: &AbortState) -> AbortDecision {
+        (**self).on_abort(error, state)
     }
 }
 
 impl<T: ?Sized + TransactionRetryPolicy> TransactionRetryPolicy for Arc<T> {
-    fn on_abort(&self, error: Error, attempts: u32, elapsed: Duration) -> RetryResult {
-        (**self).on_abort(error, attempts, elapsed)
+    fn on_abort(&self, error: Error, state: &AbortState) -> AbortDecision {
+        (**self).on_abort(error, state)
     }
 }
 
@@ -83,6 +122,7 @@ pub struct BasicTransactionRetryPolicy {
     max_attempts: u32,
     /// The total maximum time to spend retrying. If 0, this field is ignored.
     total_timeout: Duration,
+    backoff: Arc<dyn BackoffPolicy>,
 }
 
 impl BasicTransactionRetryPolicy {
@@ -103,6 +143,12 @@ impl BasicTransactionRetryPolicy {
         self
     }
 
+    /// Sets the fallback backoff when the server does not provide a retry delay.
+    pub fn with_backoff(mut self, backoff: impl Into<BackoffPolicyArg>) -> Self {
+        self.backoff = backoff.into().into();
+        self
+    }
+
     /// Returns the maximum number of attempts configured.
     pub fn max_attempts(&self) -> u32 {
         self.max_attempts
@@ -119,19 +165,37 @@ impl Default for BasicTransactionRetryPolicy {
         Self {
             max_attempts: 0,
             total_timeout: Duration::from_secs(0),
+            backoff: Arc::new(
+                ExponentialBackoffBuilder::new()
+                    .with_initial_delay(Duration::from_millis(10))
+                    .with_maximum_delay(Duration::from_secs(1))
+                    .with_scaling(1.3)
+                    .build()
+                    .expect("default retry backoff parameters are valid"),
+            ),
         }
     }
 }
 
 impl TransactionRetryPolicy for BasicTransactionRetryPolicy {
-    fn on_abort(&self, error: Error, attempts: u32, elapsed: Duration) -> RetryResult {
-        if self.max_attempts > 0 && attempts >= self.max_attempts {
-            return RetryResult::Exhausted(error);
+    fn on_abort(&self, error: Error, state: &AbortState) -> AbortDecision {
+        if self.max_attempts > 0 && state.attempts >= self.max_attempts {
+            return AbortDecision::Stop(error);
         }
-        if self.total_timeout > Duration::from_secs(0) && elapsed > self.total_timeout {
-            return RetryResult::Exhausted(error);
+        if self.total_timeout > Duration::ZERO && state.elapsed > self.total_timeout {
+            return AbortDecision::Stop(error);
         }
-        RetryResult::Continue(error)
+        let delay = state.server_delay.unwrap_or_else(|| {
+            self.backoff
+                .on_failure(&RetryState::new(true).set_attempt_count(state.attempts))
+        });
+        if let Some(deadline) = state.deadline {
+            let now = Instant::now();
+            if now >= deadline || deadline.duration_since(now) < delay {
+                return AbortDecision::Stop(error);
+            }
+        }
+        AbortDecision::retry(delay)
     }
 }
 
@@ -153,9 +217,6 @@ where
     let start_time = tokio::time::Instant::now();
     let mut attempts: u32 = 0;
 
-    // This backoff is only used if Spanner does not return a retry delay.
-    let backoff = default_retry_backoff();
-
     loop {
         attempts += 1;
         match f().await {
@@ -168,7 +229,6 @@ where
                         attempts,
                         elapsed: start_time.elapsed(),
                         policy,
-                        backoff: &backoff,
                         is_emulator,
                         deadline: None,
                     },
@@ -186,15 +246,6 @@ pub(crate) fn is_aborted(error: &Error) -> bool {
 }
 
 pub(crate) use crate::retry_delay::extract_retry_delay_from_error as extract_retry_delay;
-
-pub(crate) fn default_retry_backoff() -> ExponentialBackoff {
-    ExponentialBackoffBuilder::new()
-        .with_initial_delay(Duration::from_millis(10))
-        .with_maximum_delay(Duration::from_secs(1))
-        .with_scaling(1.3)
-        .build()
-        .expect("default retry backoff parameters are valid")
-}
 
 pub(crate) fn is_internal_emulator_error(error: &Error) -> bool {
     error.status().is_some_and(|status| {
@@ -217,7 +268,6 @@ pub(crate) struct AbortBackoffParams<'a> {
     pub(crate) attempts: u32,
     pub(crate) elapsed: Duration,
     pub(crate) policy: &'a dyn TransactionRetryPolicy,
-    pub(crate) backoff: &'a ExponentialBackoff,
     pub(crate) is_emulator: bool,
     pub(crate) deadline: Option<Instant>,
 }
@@ -229,31 +279,44 @@ pub(crate) async fn backoff_if_aborted(error: Error, params: AbortBackoffParams<
         return Err(error);
     }
 
-    let aborted_error = match params
-        .policy
-        .on_abort(error, params.attempts, params.elapsed)
-    {
-        RetryResult::Continue(err) => err,
-        RetryResult::Exhausted(err) | RetryResult::Permanent(err) => return Err(err),
+    let server_delay = params.retry_delay.or_else(|| extract_retry_delay(&error));
+    wait_for_retry(
+        error,
+        params.policy,
+        AbortState {
+            attempts: params.attempts,
+            elapsed: params.elapsed,
+            server_delay,
+            deadline: params.deadline,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn wait_for_retry(
+    error: Error,
+    policy: &dyn TransactionRetryPolicy,
+    state: AbortState,
+) -> Result<()> {
+    let delay = match policy.on_abort(error, &state) {
+        AbortDecision::Retry { delay } => delay,
+        AbortDecision::Stop(error) => return Err(error),
     };
-
-    let sleep_duration = params
-        .retry_delay
-        .or_else(|| extract_retry_delay(&aborted_error))
-        .unwrap_or_else(|| {
-            params
-                .backoff
-                .on_failure(&RetryState::new(true).set_attempt_count(params.attempts))
-        });
-
-    if let Some(deadline) = params.deadline {
-        let now = Instant::now();
-        if now >= deadline || deadline.saturating_duration_since(now) < sleep_duration {
-            return Err(aborted_error);
-        }
+    let delay_source = match state.server_delay {
+        Some(hint) if hint == delay => "server_hint",
+        Some(_) => "policy",
+        None => "fallback",
+    };
+    tracing::debug!(
+        target: "google_cloud_spanner::transaction_retry",
+        attempt = state.attempts,
+        delay_ms = delay.as_secs_f64() * 1_000.0,
+        delay_source,
+        "retrying Spanner transaction"
+    );
+    if !delay.is_zero() {
+        sleep(delay).await;
     }
-
-    sleep(sleep_duration).await;
     Ok(())
 }
 
@@ -351,21 +414,27 @@ pub(crate) mod tests {
 
     #[test]
     fn box_and_arc_dispatch_on_abort() {
+        let state = AbortState {
+            attempts: 1,
+            elapsed: Duration::from_millis(10),
+            server_delay: None,
+            deadline: None,
+        };
         let boxed: Box<dyn TransactionRetryPolicy> =
             Box::new(BasicTransactionRetryPolicy::new().with_max_attempts(2));
         let error = create_aborted_error(None);
-        let result = boxed.on_abort(error, 1, Duration::from_millis(10));
+        let result = boxed.on_abort(error, &state);
         assert!(
-            matches!(result, RetryResult::Continue(_)),
+            matches!(result, AbortDecision::Retry { .. }),
             "Box<dyn TransactionRetryPolicy> should forward on_abort to inner policy"
         );
 
         let arc: Arc<dyn TransactionRetryPolicy> =
             Arc::new(BasicTransactionRetryPolicy::new().with_max_attempts(2));
         let error = create_aborted_error(None);
-        let result = arc.on_abort(error, 1, Duration::from_millis(10));
+        let result = arc.on_abort(error, &state);
         assert!(
-            matches!(result, RetryResult::Continue(_)),
+            matches!(result, AbortDecision::Retry { .. }),
             "Arc<dyn TransactionRetryPolicy> should forward on_abort to inner policy"
         );
     }
@@ -576,11 +645,11 @@ pub(crate) mod tests {
         #[derive(Debug)]
         struct CustomPolicy;
         impl TransactionRetryPolicy for CustomPolicy {
-            fn on_abort(&self, error: Error, attempts: u32, _elapsed: Duration) -> RetryResult {
-                if attempts < 3 {
-                    RetryResult::Continue(error)
+            fn on_abort(&self, error: Error, state: &AbortState) -> AbortDecision {
+                if state.attempts < 3 {
+                    AbortDecision::retry(state.server_delay.unwrap_or(Duration::ZERO))
                 } else {
-                    RetryResult::Exhausted(error)
+                    AbortDecision::Stop(error)
                 }
             }
         }
@@ -660,7 +729,6 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn backoff_if_aborted_skips_sleep_when_deadline_passed() {
         let policy = BasicTransactionRetryPolicy::default();
-        let backoff = default_retry_backoff();
         let deadline = Instant::now() - Duration::from_millis(100);
         let error = create_aborted_error(Some(Duration::from_millis(500)));
 
@@ -672,7 +740,6 @@ pub(crate) mod tests {
                 attempts: 1,
                 elapsed: Duration::from_millis(10),
                 policy: &policy,
-                backoff: &backoff,
                 is_emulator: false,
                 deadline: Some(deadline),
             },
@@ -694,7 +761,6 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn backoff_if_aborted_skips_sleep_when_delay_exceeds_remaining_deadline() {
         let policy = BasicTransactionRetryPolicy::default();
-        let backoff = default_retry_backoff();
         let deadline = Instant::now() + Duration::from_millis(100);
         let error = create_aborted_error(Some(Duration::from_millis(500)));
 
@@ -706,7 +772,6 @@ pub(crate) mod tests {
                 attempts: 1,
                 elapsed: Duration::from_millis(10),
                 policy: &policy,
-                backoff: &backoff,
                 is_emulator: false,
                 deadline: Some(deadline),
             },
@@ -728,7 +793,6 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn backoff_if_aborted_sleeps_when_delay_within_deadline() {
         let policy = BasicTransactionRetryPolicy::default();
-        let backoff = default_retry_backoff();
         let deadline = Instant::now() + Duration::from_millis(500);
         let error = create_aborted_error(Some(Duration::from_millis(100)));
 
@@ -740,7 +804,6 @@ pub(crate) mod tests {
                 attempts: 1,
                 elapsed: Duration::from_millis(10),
                 policy: &policy,
-                backoff: &backoff,
                 is_emulator: false,
                 deadline: Some(deadline),
             },
@@ -811,9 +874,69 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn basic_policy_uses_custom_backoff_only_without_server_hint() {
+        #[derive(Debug)]
+        struct FixedBackoff;
+
+        impl BackoffPolicy for FixedBackoff {
+            fn on_failure(&self, _: &RetryState) -> Duration {
+                Duration::from_secs(2)
+            }
+        }
+
+        let policy = BasicTransactionRetryPolicy::new().with_backoff(FixedBackoff);
+        let hint = Duration::from_millis(50);
+        for (hint, expected) in [(None, Duration::from_secs(2)), (Some(hint), hint)] {
+            let start = Instant::now();
+            backoff_if_aborted(
+                create_aborted_error(hint),
+                AbortBackoffParams {
+                    retry_delay: None,
+                    attempts: 1,
+                    elapsed: Duration::ZERO,
+                    policy: &policy,
+                    is_emulator: false,
+                    deadline: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(start.elapsed(), expected);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn custom_abort_policy_can_override_server_hint() {
+        #[derive(Debug)]
+        struct OverrideHint;
+
+        impl TransactionRetryPolicy for OverrideHint {
+            fn on_abort(&self, _: Error, state: &AbortState) -> AbortDecision {
+                assert_eq!(state.server_delay, Some(Duration::from_millis(50)));
+                AbortDecision::retry(Duration::from_millis(100))
+            }
+        }
+
+        let start = Instant::now();
+        backoff_if_aborted(
+            create_aborted_error(Some(Duration::from_millis(50))),
+            AbortBackoffParams {
+                retry_delay: None,
+                attempts: 1,
+                elapsed: Duration::ZERO,
+                policy: &OverrideHint,
+                is_emulator: false,
+                deadline: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(start.elapsed(), Duration::from_millis(100));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn backoff_if_aborted_prefers_params_retry_delay() {
         let policy = BasicTransactionRetryPolicy::default();
-        let backoff = default_retry_backoff();
         // Error contains 50ms retry delay, but params specifies 250ms override.
         let error = create_aborted_error(Some(Duration::from_millis(50)));
 
@@ -825,7 +948,6 @@ pub(crate) mod tests {
                 attempts: 1,
                 elapsed: Duration::from_millis(10),
                 policy: &policy,
-                backoff: &backoff,
                 is_emulator: false,
                 deadline: None,
             },

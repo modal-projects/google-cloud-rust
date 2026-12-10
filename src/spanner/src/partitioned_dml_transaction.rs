@@ -29,14 +29,14 @@ use crate::retry_policy::SpannerRetryPolicy;
 use crate::server_streaming::stream::PartialResultSetStream;
 use crate::statement::Statement;
 use crate::transaction_retry_policy::{
-    BasicTransactionRetryPolicy, TransactionRetryPolicy, default_retry_backoff,
-    extract_retry_delay, is_aborted, is_internal_emulator_error,
+    AbortState, BasicTransactionRetryPolicy, TransactionRetryPolicy, extract_retry_delay,
+    is_aborted, is_internal_emulator_error, wait_for_retry,
 };
 use bytes::Bytes;
 use gaxi::prost::FromProto;
 use google_cloud_gax::backoff_policy::BackoffPolicy;
 use google_cloud_gax::error::rpc::Code;
-use google_cloud_gax::exponential_backoff::{ExponentialBackoff, ExponentialBackoffBuilder};
+use google_cloud_gax::exponential_backoff::ExponentialBackoffBuilder;
 use google_cloud_gax::options::RequestOptions as GaxRequestOptions;
 use google_cloud_gax::retry_result::RetryResult;
 use google_cloud_gax::retry_state::RetryState;
@@ -222,7 +222,6 @@ impl PartitionedDmlTransaction {
 
         let start_time = Instant::now();
         let mut attempts: u32 = 0;
-        let backoff = default_retry_backoff();
 
         loop {
             attempts += 1;
@@ -237,14 +236,7 @@ impl PartitionedDmlTransaction {
                     if !should_retry_transaction(&error, false, is_emulator) {
                         return Err(error);
                     }
-                    backoff_transaction_retry(
-                        error,
-                        &*retry_policy,
-                        attempts,
-                        start_time,
-                        &backoff,
-                    )
-                    .await?;
+                    backoff_transaction_retry(error, &*retry_policy, attempts, start_time).await?;
                     continue;
                 }
             };
@@ -273,14 +265,7 @@ impl PartitionedDmlTransaction {
                     if !should_retry_transaction(&error, has_progress, is_emulator) {
                         return Err(error);
                     }
-                    backoff_transaction_retry(
-                        error,
-                        &*retry_policy,
-                        attempts,
-                        start_time,
-                        &backoff,
-                    )
-                    .await?;
+                    backoff_transaction_retry(error, &*retry_policy, attempts, start_time).await?;
                 }
             }
         }
@@ -498,20 +483,14 @@ async fn backoff_transaction_retry(
     policy: &dyn TransactionRetryPolicy,
     attempts: u32,
     start_time: Instant,
-    backoff: &ExponentialBackoff,
 ) -> crate::Result<()> {
-    let error = match policy.on_abort(error, attempts, start_time.elapsed()) {
-        RetryResult::Continue(error) => error,
-        RetryResult::Exhausted(error) | RetryResult::Permanent(error) => {
-            return Err(error);
-        }
+    let state = AbortState {
+        attempts,
+        elapsed: start_time.elapsed(),
+        server_delay: extract_retry_delay(&error),
+        deadline: None,
     };
-    let sleep_duration = extract_retry_delay(&error)
-        .unwrap_or_else(|| backoff.on_failure(&RetryState::new(true).set_attempt_count(attempts)));
-    if !sleep_duration.is_zero() {
-        sleep(sleep_duration).await;
-    }
-    Ok(())
+    wait_for_retry(error, policy, state).await
 }
 
 #[cfg(test)]
